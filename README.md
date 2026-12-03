@@ -7,7 +7,7 @@ Teto sits beside the lesson in a real VRM model, reads the current teaching/prac
 ## What this is
 
 - **Character:** Kasane Teto Voicepeak v1.0 VRM, loaded with three-vrm. Humanoid rig, MToon materials, expressions, blink, and `aa` lip-sync.
-- **Voice:** local Teto RVC v2 model over Edge English TTS. Natural English in Teto's timbre.
+- **Voice:** [Fish Audio](https://fish.audio) cloud TTS with a community Teto voice (default, free `s3-pro-free` model), or the local Teto RVC v2 model over Edge English TTS.
 - **Reader:** latest explanation or whole lesson, complete block-aware sentence highlighting, prefetch, pause/resume, speed control, click-any-paragraph jumping, and automatic reading of every new prompt (teaching, practice and probe phases).
 - **Chibi:** a small always-on Teto head in the corner. It lip-syncs with the voice, can be dragged anywhere, pauses/resumes when clicked, and opens the full reader on double-click.
 - **Progression:** local reading XP, levels and titles using the [MEE6-style curve](https://github.com/Mee6/Mee6-documentation/blob/master/docs/levels_xp.md), with a daily streak bonus. Everything is stored in the LearnHarness profile; no model calls or network.
@@ -34,7 +34,20 @@ Then enable **Teto Study Buddy** in **Settings → Community plugins** and resta
 
 > The old `uma-study-buddy` plugin should be disabled so two reader actions do not appear. Its project folder is untouched.
 
-## Start the Teto voice
+## Fish Audio voice (default)
+
+1. Create an API key at <https://fish.audio/app/api-keys>.
+2. In LearnHarness open **Settings → Teto Study Buddy → Voice setup**, paste the key under **Fish Audio** and press **Save key**.
+   The key is stored only in the plugin's data folder (`data/fish.json`, mode 600) and is never sent back to the page. A `FISH_API_KEY` environment variable also works.
+3. Pick a voice with **Search voices** (default: `a3b3f0a9c49340bd8fa722d83c81cb08`, "teto", English) and press **Test voice**.
+
+Notes, from the [Fish Audio docs](https://docs.fish.audio):
+
+- The model is sent in the `model` header. Only `s3-pro-free`, `s3-pro`, `s2.1-pro` and `drama-3` are allowed, because Fish quietly bills an unknown header as `s2.1-pro`. `s3-pro-free` is $0 under fair-use limits; the others cost API credit.
+- S3 Pro reads `[text]` as a delivery direction and skips it, so square brackets in lessons are sent as parentheses.
+- 429 and 5xx are retried twice with backoff; at most 3 requests run at once (pay-as-you-go allows 5). Any other failure falls back to Edge for that sentence and is not cached.
+
+## Start the local RVC voice (optional)
 
 The RVC voice runs as a supervised user service:
 
@@ -78,7 +91,7 @@ See [docs/TETO.md](docs/TETO.md) for model/voice details and licensing.
 - Inline reading highlights the spoken sentence (including headings and display equations) in the lesson. Turn off **Read inline in the lesson** in settings to open the full reader on **Read with Teto** instead.
 - **XP / levels:** each completed sentence earns a few XP, finishing a passage earns a bonus, and the first read of the day pays a streak bonus. The badge under the chibi shows level and progress.
 - **Latest explanation** / **whole lesson** toggle, sentence jumping, play/pause, previous/next, stop and speed live in the full reader.
-- **Character** opens model/clip import; **Voice** switches between Edge, RVC, and GPT-SoVITS; **Cheer me on** uses reaction clips when installed.
+- **Character** opens model/clip import; **Voice** switches between Fish Audio, Edge, RVC, and GPT-SoVITS, and holds the Fish Audio key and voice search; **Cheer me on** uses reaction clips when installed.
 
 ## Project layout
 

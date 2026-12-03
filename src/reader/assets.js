@@ -6,6 +6,8 @@
  * uploaded to the network.
  */
 
+import { FISH_DEFAULT_MODEL, FISH_DEFAULT_VOICE } from "./tts-request.js";
+
 const DB_NAME = "teto-study-buddy";
 const DB_VERSION = 1;
 const ASSETS = "assets";
@@ -147,11 +149,15 @@ export async function setMeta(key, value) {
 
 export const DEFAULT_SETTINGS = Object.freeze({
   characterId: "kasane-teto",
-  engine: "rvc",
+  engine: "fish",
+  cloudEngine: "fish",
+  localEngine: "rvc",
   edgeVoice: "en-US-AvaNeural",
   speed: 1,
   cloneUrl: "http://127.0.0.1:9880",
   rvcUrl: "http://127.0.0.1:5052",
+  fishModel: FISH_DEFAULT_MODEL,
+  fishVoiceId: FISH_DEFAULT_VOICE,
   showText: true,
   useClips: true,
   reduceMotion: false,
@@ -163,14 +169,29 @@ export const DEFAULT_SETTINGS = Object.freeze({
   autoRead: true,
 });
 
-export async function loadSettings() {
-  const stored = await getMeta("settings", {});
-  const value = { ...DEFAULT_SETTINGS, ...(stored && typeof stored === "object" ? stored : {}) };
-  return value;
+/**
+ * Settings are stored by the backend (stable plugin data directory). The
+ * renderer origin changes on every LearnHarness launch, so IndexedDB alone
+ * forgot the chosen engine/voice; it is kept as a fallback and migration path.
+ */
+export async function loadSettings(ctx) {
+  let stored = null;
+  if (ctx?.call) {
+    try { stored = await ctx.call("settings.get"); } catch { /* fall back to IndexedDB */ }
+  }
+  if (!stored || typeof stored !== "object" || !Object.keys(stored).length) {
+    const legacy = await getMeta("settings", null);
+    stored = legacy && typeof legacy === "object" ? legacy : {};
+    if (Object.keys(stored).length && ctx?.call) void ctx.call("settings.set", { ...DEFAULT_SETTINGS, ...stored }).catch(() => {});
+  }
+  return { ...DEFAULT_SETTINGS, ...stored };
 }
 
-export async function saveSettings(settings) {
+export async function saveSettings(settings, ctx) {
   const value = { ...DEFAULT_SETTINGS, ...settings };
+  if (ctx?.call) {
+    try { await ctx.call("settings.set", value); } catch (error) { console.warn("Teto: could not save settings to the plugin data folder.", error); }
+  }
   await setMeta("settings", value);
   return value;
 }

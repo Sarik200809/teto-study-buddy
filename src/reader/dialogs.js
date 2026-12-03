@@ -3,19 +3,9 @@
 import {
   deleteAsset, formatBytes, putAsset,
 } from "./assets.js";
-
-const EDGE_VOICES = [
-  ["en-US-AvaNeural", "Ava · warm and natural"],
-  ["en-US-EmmaNeural", "Emma · young and lively"],
-  ["en-US-MichelleNeural", "Michelle · soft and gentle"],
-  ["en-US-AnaNeural", "Ana · bright and childlike"],
-  ["en-US-AriaNeural", "Aria · soft and warm"],
-  ["en-US-JennyNeural", "Jenny · clear and friendly"],
-  ["en-GB-MaisieNeural", "Maisie · British, playful"],
-  ["en-GB-SoniaNeural", "Sonia · British, gentle"],
-  ["en-AU-NatashaNeural", "Natasha · Australian"],
-  ["ja-JP-NanamiNeural", "Nanami · Japanese accent, English text"],
-];
+import {
+  EDGE_VOICES, ENGINES, FISH_DEFAULT_VOICE, FISH_MODELS, engineForSource, setEngine, ttsRequest, voiceSource,
+} from "./tts-request.js";
 
 const ASSET_LABELS = {
   idle: "Idle loop", talk: "Talking loop", happy: "Happy loop", think: "Thinking loop",
@@ -90,58 +80,215 @@ function select(options, value) {
   return node;
 }
 
-export function openVoiceDialog(app) {
+export function openVoiceDialog(app, { onClosed } = {}) {
   const ctx = app.ctx;
   let handle;
+  let notified = false;
+  const notifyClosed = () => {
+    if (notified) return;
+    notified = true;
+    try { onClosed?.(); } catch { /* ignore */ }
+  };
   const content = (container, signal) => {
     container.append(el("h2", "teto-dialog__title", "Voice"));
-    const intro = el("p", "teto-dialog__lead", "English text can be read by a neural voice, by the local Teto RVC model, or by GPT-SoVITS zero-shot from a short reference clip.");
-    container.append(intro);
+    container.append(el("p", "teto-dialog__lead", "Choose where Teto's voice comes from. Only the settings for that choice are shown."));
 
-    const engine = select([
-      ["edge", "English neural TTS (Edge)"],
-      ["rvc", "Cloned voice · RVC (local model)"],
-      ["clone", "Cloned voice · GPT-SoVITS"],
-    ], app.settings.engine);
+    const panels = [];
+    const panel = (engines, ...children) => {
+      const node = el("div", "teto-panel teto-dialog__panel");
+      node.dataset.for = engines;
+      node.append(...children);
+      panels.push(node);
+      return node;
+    };
+
+    /* --------------------------------------------------- source + engine */
+    const sourceRow = el("div", "teto-source");
+    sourceRow.setAttribute("role", "radiogroup");
+    sourceRow.setAttribute("aria-label", "Where the voice runs");
+    const sourceButtons = [
+      ["cloud", "Cloud", "Fish Audio or Microsoft Edge. Needs internet."],
+      ["local", "Local", "RVC or GPT-SoVITS on this computer."],
+    ].map(([id, title, text]) => {
+      const option = button("", "teto-source__option");
+      option.setAttribute("role", "radio");
+      option.dataset.source = id;
+      option.append(el("strong", "", title), el("span", "", text));
+      option.addEventListener("click", () => {
+        setEngine(app.settings, engineForSource(app.settings, id));
+        void app.saveSettings();
+        app.narrator.clearCache();
+        refresh();
+      });
+      sourceRow.append(option);
+      return option;
+    });
+    container.append(sourceRow);
+
+    const engine = el("select", "teto-input");
     engine.addEventListener("change", () => {
-      app.settings.engine = engine.value;
+      setEngine(app.settings, engine.value);
       void app.saveSettings();
+      app.narrator.clearCache();
       refresh();
     });
     container.append(field("Engine", engine));
 
+    /* ------------------------------------------------------ Fish Audio */
+    const fishKeyStatus = statusLine("Checking for a saved API key…");
+    const fishKey = el("input", "teto-input");
+    fishKey.type = "password";
+    fishKey.autocomplete = "off";
+    fishKey.spellcheck = false;
+    fishKey.placeholder = "Paste your API key (fish.audio → API keys)";
+    const keyRow = el("div", "teto-inline-row");
+    const saveKey = button("Save key", "teto-btn");
+    const clearKey = button("Remove", "teto-btn teto-btn--ghost");
+    keyRow.append(fishKey, saveKey, clearKey);
+    const keyField = field("API key", keyRow, "Kept only in this plugin's data folder (file mode 600) and sent only to api.fish.audio.");
+
+    const showFishStatus = (state) => {
+      fishKeyStatus.textContent = state?.hasKey
+        ? `Key saved (${state.hint})${state.source === "env" ? " from FISH_API_KEY" : ""}.`
+        : "No API key yet. Until you add one, Teto reads with the Edge voice.";
+      clearKey.hidden = !(state?.hasKey && state.source === "saved");
+    };
+    const loadFishStatus = () => ctx.call("fish.status").then(showFishStatus).catch((error) => {
+      fishKeyStatus.textContent = error instanceof Error ? error.message : "Could not read the key status.";
+    });
+    saveKey.addEventListener("click", async () => {
+      saveKey.disabled = true;
+      try {
+        const state = await ctx.call("fish.setKey", { apiKey: fishKey.value });
+        fishKey.value = "";
+        app.narrator.clearCache();
+        showFishStatus(state);
+      } catch (error) {
+        fishKeyStatus.textContent = error instanceof Error ? error.message : "Could not save the key.";
+      } finally {
+        saveKey.disabled = false;
+      }
+    });
+    clearKey.addEventListener("click", async () => {
+      await ctx.call("fish.clearKey");
+      app.narrator.clearCache();
+      await loadFishStatus();
+    });
+
+    const fishModel = select(FISH_MODELS, app.settings.fishModel);
+    fishModel.addEventListener("change", () => {
+      app.settings.fishModel = fishModel.value;
+      void app.saveSettings();
+    });
+
+    const fishVoice = el("input", "teto-input");
+    fishVoice.spellcheck = false;
+    fishVoice.maxLength = 32;
+    fishVoice.placeholder = FISH_DEFAULT_VOICE;
+    const fishVoiceStatus = statusLine();
+    const setFishVoice = (id, title = "") => {
+      const value = String(id || "").trim().toLowerCase();
+      if (value && !/^[a-f0-9]{32}$/.test(value)) {
+        fishVoiceStatus.textContent = "Voice IDs are 32 hex characters, the end of a fish.audio voice URL.";
+        return;
+      }
+      app.settings.fishVoiceId = value || FISH_DEFAULT_VOICE;
+      fishVoice.value = app.settings.fishVoiceId;
+      void app.saveSettings();
+      app.narrator.clearCache();
+      fishVoiceStatus.textContent = title ? `Using “${title}”.` : "Voice saved.";
+    };
+    fishVoice.addEventListener("change", () => setFishVoice(fishVoice.value));
+
+    const searchRow = el("div", "teto-inline-row");
+    const searchInput = el("input", "teto-input");
+    searchInput.type = "search";
+    searchInput.value = "kasane teto";
+    searchInput.placeholder = "Search the voice library";
+    const searchButton = button("Search", "teto-btn");
+    searchRow.append(searchInput, searchButton);
+    const results = el("div", "teto-fish-results");
+
+    const runSearch = async () => {
+      searchButton.disabled = true;
+      fishVoiceStatus.textContent = "Searching Fish Audio…";
+      results.replaceChildren();
+      try {
+        const found = await ctx.call("fish.voices", { query: searchInput.value });
+        fishVoiceStatus.textContent = found.items.length ? "" : "No trained voices matched.";
+        for (const voice of found.items) {
+          const row = el("div", "teto-fish-voice");
+          const info = el("div", "teto-fish-voice__info");
+          info.append(el("strong", "", voice.title || voice.id));
+          const meta = [voice.languages.join(", "), `${voice.uses.toLocaleString()} uses`, voice.author && `by ${voice.author}`].filter(Boolean).join(" · ");
+          info.append(el("span", "", meta));
+          const use = button(voice.id === app.settings.fishVoiceId ? "In use" : "Use", "teto-btn teto-btn--small");
+          use.addEventListener("click", () => {
+            setFishVoice(voice.id, voice.title);
+            for (const other of results.querySelectorAll("button")) other.textContent = "Use";
+            use.textContent = "In use";
+          });
+          row.append(info, use);
+          results.append(row);
+        }
+      } catch (error) {
+        fishVoiceStatus.textContent = error instanceof Error ? error.message : "Voice search failed.";
+      } finally {
+        searchButton.disabled = false;
+      }
+    };
+    searchButton.addEventListener("click", () => { void runSearch(); });
+    searchInput.addEventListener("keydown", (event) => {
+      if (event.key === "Enter") { event.preventDefault(); void runSearch(); }
+    });
+
+    const fishGrid = el("div", "teto-dialog__grid teto-dialog__grid--even");
+    fishGrid.append(
+      field("Model", fishModel, "s3-pro-free is $0 (fair use). Paid models use your Fish credit."),
+      field("Voice ID", fishVoice, "From the search below or a fish.audio voice URL."),
+    );
+    container.append(panel("fish",
+      keyField, fishKeyStatus, fishGrid,
+      field("Find a voice", searchRow), fishVoiceStatus, results,
+    ));
+
+    /* ------------------------------------------- Edge voice (edge, rvc) */
     const edgeVoice = select(EDGE_VOICES, app.settings.edgeVoice);
     edgeVoice.addEventListener("change", () => {
       app.settings.edgeVoice = edgeVoice.value;
       void app.saveSettings();
-      refresh();
+      app.narrator.clearCache();
     });
-    container.append(field("English voice", edgeVoice, "Used when the cloned voice is unavailable, or when Engine is set to Edge."));
+    const edgeField = field("English voice", edgeVoice);
+    container.append(panel("edge rvc", edgeField));
 
-    const cloneUrl = el("input", "teto-input");
-    cloneUrl.type = "url";
-    cloneUrl.value = app.settings.cloneUrl || "http://127.0.0.1:9880";
-    cloneUrl.addEventListener("change", () => {
-      app.settings.cloneUrl = cloneUrl.value.trim();
-      void app.saveSettings();
-    });
-    container.append(field("GPT-SoVITS API", cloneUrl, "Run api_v2.py locally. Loopback URLs only."));
-
+    /* ------------------------------------------------------------ RVC */
     const rvcUrl = el("input", "teto-input");
     rvcUrl.type = "url";
-    rvcUrl.value = app.settings.rvcUrl || "http://127.0.0.1:5052";
     rvcUrl.addEventListener("change", () => {
       app.settings.rvcUrl = rvcUrl.value.trim();
       void app.saveSettings();
     });
-    container.append(field("RVC API", rvcUrl, "Run scripts/start-teto.sh for the Teto RVC model. No reference clip is needed."));
+    container.append(panel("rvc", field("RVC server", rvcUrl, "Start it with scripts/start-teto.sh or the teto-rvc service. Loopback URLs only.")));
 
+    /* ------------------------------------------------------ GPT-SoVITS */
+    const cloneUrl = el("input", "teto-input");
+    cloneUrl.type = "url";
+    cloneUrl.addEventListener("change", () => {
+      app.settings.cloneUrl = cloneUrl.value.trim();
+      void app.saveSettings();
+    });
     const refStatus = statusLine();
     const prompt = el("textarea", "teto-input teto-textarea");
     prompt.rows = 3;
     prompt.placeholder = "Transcript of the reference clip (Japanese is fine)";
-    prompt.value = app.voiceState?.promptText || "";
     const promptLang = select([["ja", "Japanese"], ["en", "English"], ["zh", "Chinese"], ["ko", "Korean"]], app.voiceState?.promptLang || "ja");
+    const saveTranscript = async () => {
+      await ctx.call("voiceConfig.set", { characterId: app.character.id, promptText: prompt.value, promptLang: promptLang.value });
+      await app.refreshVoiceState();
+    };
+    prompt.addEventListener("change", () => { void saveTranscript().catch(() => {}); });
+    promptLang.addEventListener("change", () => { void saveTranscript().catch(() => {}); });
     const refInput = el("input", "teto-file");
     refInput.type = "file";
     refInput.accept = "audio/wav,audio/mpeg,audio/flac,audio/ogg,audio/mp4,audio/*";
@@ -152,135 +299,128 @@ export function openVoiceDialog(app) {
       refStatus.textContent = "Saving reference…";
       try {
         const dataBase64 = await fileBase64(file);
-        const result = await ctx.call("voiceRef.save", {
-          characterId: app.character.id, filename: file.name, dataBase64,
-        });
+        const result = await ctx.call("voiceRef.save", { characterId: app.character.id, filename: file.name, dataBase64 });
         await app.refreshVoiceState();
         refStatus.textContent = `Reference saved: ${result.refName} (${formatBytes(result.refBytes)})`;
-        refresh();
       } catch (error) {
         refStatus.textContent = error instanceof Error ? error.message : "Could not save the reference.";
       }
     });
-    container.append(field("Reference clip", refInput, "WAV or MP3, 5–10 seconds, one clean line, no music."));
-    container.append(refStatus);
-
-    const promptWrap = el("div", "teto-dialog__grid");
-    promptWrap.append(field("Reference transcript", prompt, "The words actually spoken in the clip. Empty is allowed but lowers quality."));
-    promptWrap.append(field("Transcript language", promptLang));
-    container.append(promptWrap);
-
-    const actions = el("div", "teto-dialog__actions");
-    const saveButton = button("Save voice settings", "teto-btn teto-btn--primary");
-    saveButton.addEventListener("click", async () => {
-      app.settings.engine = engine.value;
-      app.settings.edgeVoice = edgeVoice.value;
-      app.settings.cloneUrl = cloneUrl.value.trim();
-      app.settings.rvcUrl = rvcUrl.value.trim();
-      await app.saveSettings();
-      try {
-        await ctx.call("voiceConfig.set", {
-          characterId: app.character.id,
-          promptText: prompt.value,
-          promptLang: promptLang.value,
-        });
-        await app.refreshVoiceState();
-        refStatus.textContent = "Voice settings saved.";
-        refresh();
-      } catch (error) {
-        refStatus.textContent = error instanceof Error ? error.message : "Could not save voice settings.";
-      }
-    });
-    actions.append(saveButton);
-
-    const testButton = button("Test voice", "teto-btn");
-    testButton.addEventListener("click", async () => {
-      testButton.disabled = true;
-      refStatus.textContent = "Synthesizing…";
-      try {
-        await ctx.call("voiceConfig.set", {
-          characterId: app.character.id,
-          promptText: prompt.value,
-          promptLang: promptLang.value,
-        });
-        await app.refreshVoiceState();
-        const result = await ctx.call("tts", {
-          text: `Hello! I'm ${app.character.name}. Let's study together.`,
-          characterId: app.character.id,
-          engine: engine.value,
-          edgeVoice: edgeVoice.value,
-          rate: Math.round(((app.settings.speed || 1) - 1) * 100),
-          pitch: 0,
-          speed: app.settings.speed || 1,
-          cloneUrl: cloneUrl.value.trim(),
-          rvcUrl: rvcUrl.value.trim(),
-          strict: engine.value !== "edge",
-        });
-        const buffer = await app.audio.decodeBase64(result.audioBase64);
-        app.audio.stop();
-        app.audio.play(buffer);
-        refStatus.textContent = result.fallbackReason
-          ? `Clone failed, used English TTS: ${result.fallbackReason}`
-          : `Playing ${result.engine === "clone" ? "cloned" : "English"} voice.`;
-      } catch (error) {
-        refStatus.textContent = error instanceof Error ? error.message : "Voice test failed.";
-      } finally {
-        testButton.disabled = false;
-      }
-    });
-    actions.append(testButton);
-
-    const checkButton = button("Check API", "teto-btn teto-btn--ghost");
-    checkButton.addEventListener("click", async () => {
-      checkButton.disabled = true;
-      refStatus.textContent = "Checking engines…";
-      try {
-        const result = await ctx.call("engines", { cloneUrl: cloneUrl.value.trim(), rvcUrl: rvcUrl.value.trim() });
-        refStatus.textContent = `Edge: ${result.edge?.reachable ? "ready" : "unavailable"} · RVC: ${result.rvc?.reachable ? "reachable" : result.rvc?.detail || "unreachable"} · GPT-SoVITS: ${result.clone?.reachable ? "reachable" : result.clone?.detail || "unreachable"}`;
-      } catch (error) {
-        refStatus.textContent = error instanceof Error ? error.message : "Engine check failed.";
-      } finally {
-        checkButton.disabled = false;
-      }
-    });
-    actions.append(checkButton);
-
-    const clearButton = button("Clear reference", "teto-btn teto-btn--danger");
-    clearButton.addEventListener("click", async () => {
+    const clearRef = button("Clear reference", "teto-btn teto-btn--danger teto-btn--small");
+    clearRef.addEventListener("click", async () => {
       await ctx.call("voiceRef.clear", { characterId: app.character.id });
       await app.refreshVoiceState();
       app.narrator.clearCache();
       refStatus.textContent = "Reference cleared.";
-      refresh();
     });
-    actions.append(clearButton);
+    const promptWrap = el("div", "teto-dialog__grid");
+    promptWrap.append(
+      field("Reference transcript", prompt, "The words spoken in the clip. Empty is allowed but lowers quality."),
+      field("Transcript language", promptLang),
+    );
+    container.append(panel("clone",
+      field("GPT-SoVITS server", cloneUrl, "Run api_v2.py locally. Loopback URLs only."),
+      field("Reference clip", refInput, "WAV or MP3, 5–10 seconds, one clean line, no music."),
+      refStatus, promptWrap, clearRef,
+    ));
 
+    /* --------------------------------------------------------- actions */
+    const status = statusLine();
+    const actions = el("div", "teto-dialog__actions");
+    const testButton = button("Test voice", "teto-btn teto-btn--primary");
+    testButton.addEventListener("click", async () => {
+      testButton.disabled = true;
+      status.textContent = "Synthesizing…";
+      try {
+        if (app.settings.engine === "clone") await saveTranscript();
+        const result = await ctx.call("tts", ttsRequest(
+          { ...app.settings, characterId: app.character.id },
+          app.voiceState,
+          `Hello! I'm ${app.character.name}. Let's study together.`,
+          { strict: true, engine: app.settings.engine },
+        ));
+        const buffer = await app.audio.decodeBase64(result.audioBase64);
+        app.audio.stop();
+        app.audio.play(buffer);
+        const name = { fish: "Fish Audio", rvc: "RVC", clone: "GPT-SoVITS", edge: "Edge" }[result.engine] || result.engine;
+        status.textContent = `Playing the ${name} voice${result.cached ? " (cached)" : ""}.`;
+      } catch (error) {
+        status.textContent = error instanceof Error ? error.message : "Voice test failed.";
+      } finally {
+        testButton.disabled = false;
+      }
+    });
+    const checkButton = button("Check connection", "teto-btn");
+    checkButton.addEventListener("click", async () => {
+      checkButton.disabled = true;
+      status.textContent = "Checking…";
+      const current = app.settings.engine;
+      try {
+        const result = await ctx.call("engines", {
+          fish: current === "fish",
+          fishVoiceId: app.settings.fishVoiceId,
+          rvcUrl: current === "rvc" ? rvcUrl.value.trim() : undefined,
+          cloneUrl: current === "clone" ? cloneUrl.value.trim() : undefined,
+        });
+        const entry = current === "fish" ? result.fish : current === "rvc" ? result.rvc : current === "clone" ? result.clone : result.edge;
+        status.textContent = entry?.reachable
+          ? `Ready${entry.detail && entry.detail !== "reachable" ? `: ${entry.detail}` : "."}`
+          : `Not ready: ${entry?.detail || "unreachable"}`;
+      } catch (error) {
+        status.textContent = error instanceof Error ? error.message : "Check failed.";
+      } finally {
+        checkButton.disabled = false;
+      }
+    });
     const closeButton = button("Close", "teto-btn teto-btn--ghost");
     closeButton.addEventListener("click", () => handle?.dispose());
-    actions.append(closeButton);
-    container.append(actions);
+    actions.append(testButton, checkButton, closeButton);
+    container.append(actions, status);
 
     function refresh() {
-      engine.value = app.settings.engine;
-      const hasRef = Boolean(app.voiceState?.hasRef);
-      refStatus.textContent = hasRef
-        ? `Reference: ${app.voiceState.refName || "installed"}`
-        : engine.value === "rvc"
-          ? "RVC uses the trained local model; the reference clip below is only for GPT-SoVITS."
-          : "No reference clip installed for this character yet.";
+      const current = app.settings.engine;
+      const source = voiceSource(current);
+      for (const option of sourceButtons) {
+        const on = option.dataset.source === source;
+        option.classList.toggle("is-active", on);
+        option.setAttribute("aria-checked", String(on));
+      }
+      engine.replaceChildren();
+      for (const [id, label] of ENGINES[source]) {
+        const option = el("option", "", label);
+        option.value = id;
+        engine.append(option);
+      }
+      engine.value = current;
+      for (const node of panels) node.hidden = !node.dataset.for.split(" ").includes(current);
+      edgeField.querySelector(".teto-field__label").textContent = current === "rvc" ? "Base voice (RVC turns it into Teto)" : "English voice";
+      checkButton.hidden = current === "edge";
+      fishModel.value = app.settings.fishModel;
+      fishVoice.value = app.settings.fishVoiceId || FISH_DEFAULT_VOICE;
       edgeVoice.value = app.settings.edgeVoice;
-      cloneUrl.value = app.settings.cloneUrl || "http://127.0.0.1:9880";
       rvcUrl.value = app.settings.rvcUrl || "http://127.0.0.1:5052";
+      cloneUrl.value = app.settings.cloneUrl || "http://127.0.0.1:9880";
       prompt.value = app.voiceState?.promptText || "";
       promptLang.value = app.voiceState?.promptLang || "ja";
-      testButton.disabled = false;
+      refStatus.textContent = app.voiceState?.hasRef
+        ? `Reference: ${app.voiceState.refName || "installed"}`
+        : "No reference clip installed for this character yet.";
+      status.textContent = "";
+      if (current === "fish") void loadFishStatus();
     }
     refresh();
 
-    signal.addEventListener("abort", () => container.replaceChildren(), { once: true });
-    return () => container.replaceChildren();
+    let closed = false;
+    const finish = () => {
+      if (closed) return;
+      closed = true;
+      container.replaceChildren();
+      notifyClosed();
+    };
+    signal.addEventListener("abort", finish, { once: true });
+    return finish;
   };
-  handle = ctx.ui.openDialog({ title: "Teto voice", content }, { signal: app.activationSignal });
+  handle = ctx.ui.openDialog({ title: "Teto voice", content, onClose: notifyClosed }, { signal: app.activationSignal });
   return handle;
 }
 

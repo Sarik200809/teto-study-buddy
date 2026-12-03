@@ -3,6 +3,8 @@
  * It owns no DOM; the reader UI subscribes to its events.
  */
 
+import { ttsCacheKey, ttsRequest } from "./tts-request.js";
+
 export class Narrator {
   constructor({ ctx, engine, getSettings, getVoiceState, onEvent }) {
     this.ctx = ctx;
@@ -45,26 +47,11 @@ export class Narrator {
     if (!sentence) throw new Error("No sentence at that position.");
     const settings = this.getSettings();
     const voiceState = this.getVoiceState?.() ?? {};
-    const speed = Number(settings.speed) || 1;
-    const key = `${settings.characterId}|${speed}|${settings.engine}|${settings.edgeVoice}|${settings.rvcUrl}|${voiceState?.hasRef ? "ref" : "noref"}|${sentence}`;
+    const key = ttsCacheKey(settings, voiceState, sentence);
     const cached = this.buffers.get(key);
     if (cached) return cached;
 
-    const engineMode = settings.engine === "clone" && voiceState.hasRef
-      ? "clone"
-      : settings.engine === "rvc" ? "rvc" : "edge";
-    const result = await this.ctx.call("tts", {
-      text: sentence,
-      characterId: settings.characterId,
-      engine: engineMode,
-      edgeVoice: settings.edgeVoice,
-      rate: Math.round((speed - 1) * 100),
-      pitch: 0,
-      speed,
-      cloneUrl: settings.cloneUrl,
-      rvcUrl: settings.rvcUrl,
-      strict: strict || engineMode === "edge",
-    });
+    const result = await this.ctx.call("tts", ttsRequest(settings, voiceState, sentence, { strict }));
     if (!result || typeof result.audioBase64 !== "string") throw new Error("The voice service returned no audio.");
     const buffer = await this.engine.decodeBase64(result.audioBase64);
     this.buffers.set(key, buffer);
@@ -74,16 +61,14 @@ export class Narrator {
     }
     if (result.fallbackReason && result.fallbackReason !== this.lastFallback) {
       this.lastFallback = result.fallbackReason;
-      this.emit({ type: "notice", level: "warning", message: `Cloned voice unavailable: ${result.fallbackReason}. Using English TTS.` });
+      this.emit({ type: "notice", level: "warning", message: `Teto's voice is unavailable: ${result.fallbackReason}. Using English TTS.` });
     }
     return buffer;
   }
 
   prefetch(index) {
     if (index < 0 || index >= this.sentences.length) return;
-    const settings = this.getSettings();
-    const voiceState = this.getVoiceState?.() ?? {};
-    const key = `${settings.characterId}|${Number(settings.speed) || 1}|${settings.engine}|${settings.edgeVoice}|${settings.rvcUrl}|${voiceState?.hasRef ? "ref" : "noref"}|${this.sentences[index]}`;
+    const key = ttsCacheKey(this.getSettings(), this.getVoiceState?.() ?? {}, this.sentences[index]);
     if (this.buffers.has(key) || this.prefetching.has(key)) return;
     this.prefetching.add(key);
     this.bufferFor(index).catch(() => {}).finally(() => this.prefetching.delete(key));

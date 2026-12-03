@@ -14,6 +14,9 @@ import { markdownToSpeech, selectPassages, splitSentences } from "./reader/extra
 import { InlineReader, visibleLessonBlocks, sentenceIndexForBlock } from "./inline-reader.js";
 import { FloatingHead } from "./floating-head.js";
 import { Progress } from "./reader/progress.js";
+import {
+  EDGE_VOICES, ENGINES, FISH_DEFAULT_VOICE, FISH_MODELS, engineForSource, setEngine, ttsRequest, voiceSource,
+} from "./reader/tts-request.js";
 
 const ICON = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 5.5A2.5 2.5 0 0 1 6.5 3H11v16H6.5A2.5 2.5 0 0 0 4 21.5z"></path><path d="M20 5.5A2.5 2.5 0 0 0 17.5 3H13v16h4.5a2.5 2.5 0 0 1 2.5 2.5z"></path></svg>`;
 
@@ -176,7 +179,7 @@ class App {
   async hydrate() {
     try {
       this.catalog = await loadCatalog(this.ctx);
-      this.settings = await loadSettings();
+      this.settings = await loadSettings(this.ctx);
       this.character = findCharacter(this.catalog, this.settings.characterId);
       if (this.settings.characterId !== this.character.id) {
         this.settings.characterId = this.character.id;
@@ -600,7 +603,7 @@ class App {
   }
 
   async saveSettings() {
-    this.settings = await saveSettings(this.settings);
+    this.settings = await saveSettings(this.settings, this.ctx);
     return this.settings;
   }
 
@@ -648,22 +651,7 @@ class App {
   }
 
   async speakLine(text) {
-    const settings = this.settings;
-    const engineMode = settings.engine === "clone" && this.voiceState?.hasRef
-      ? "clone"
-      : settings.engine === "rvc" ? "rvc" : "edge";
-    const result = await this.ctx.call("tts", {
-      text,
-      characterId: settings.characterId,
-      engine: engineMode,
-      edgeVoice: settings.edgeVoice,
-      rate: Math.round(((settings.speed || 1) - 1) * 100),
-      pitch: 0,
-      speed: settings.speed || 1,
-      cloneUrl: settings.cloneUrl,
-      rvcUrl: settings.rvcUrl,
-      strict: engineMode === "edge",
-    });
+    const result = await this.ctx.call("tts", ttsRequest(this.settings, this.voiceState, text));
     await this.narrator.playClip(base64ToBlob(result.audioBase64, result.mime));
     return result;
   }
@@ -677,7 +665,7 @@ class App {
     }
   }
 
-  async openVoiceDialog() { await this.ready; return openVoiceDialog(this); }
+  async openVoiceDialog(options) { await this.ready; return openVoiceDialog(this, options); }
   async openAssetsDialog() { await this.ready; return openAssetsDialog(this); }
   async open3DDialog() { await this.ready; return open3DDialog(this); }
 
@@ -725,116 +713,201 @@ class App {
       const root = el("div", "teto-settings");
       root.innerHTML = `
         <h2>Teto Study Buddy</h2>
-        <p class="teto-settings__lead">Defaults for the reader. Per-character voice references and clips are managed from the reader or this page.</p>
-        <div class="teto-settings__grid">
-          <label class="teto-field"><span class="teto-field__label">Default character</span><select class="teto-input" data-role="character"></select></label>
-          <label class="teto-field"><span class="teto-field__label">Engine</span><select class="teto-input" data-role="engine">
-            <option value="edge">English neural TTS (Edge)</option>
-            <option value="rvc">Cloned voice · RVC (local)</option>
-            <option value="clone">Cloned voice · GPT-SoVITS</option>
-          </select></label>
-          <label class="teto-field"><span class="teto-field__label">English voice</span><select class="teto-input" data-role="edge"></select></label>
-          <label class="teto-field"><span class="teto-field__label">Reading speed</span><select class="teto-input" data-role="speed">
-            <option value="0.75">0.75×</option><option value="0.9">0.9×</option><option value="1">1×</option>
-            <option value="1.1">1.1×</option><option value="1.25">1.25×</option><option value="1.5">1.5×</option>
-          </select></label>
-          <label class="teto-field teto-field--wide"><span class="teto-field__label">RVC API URL</span><input class="teto-input" data-role="rvc-url" type="url"></label>
-          <label class="teto-field teto-field--wide"><span class="teto-field__label">GPT-SoVITS API URL</span><input class="teto-input" data-role="clone-url" type="url"></label>
-        </div>
-        <div class="teto-settings__checks">
-          <label><input type="checkbox" data-role="clips"> Play Japanese reaction clips</label>
-          <label><input type="checkbox" data-role="scroll"> Auto-scroll the highlighted sentence</label>
-          <label><input type="checkbox" data-role="text"> Show the lesson text panel</label>
-          <label><input type="checkbox" data-role="3d"> Use the 3D model in the reader when one is installed (experimental)</label>
-          <label><input type="checkbox" data-role="inline"> Read inline in the lesson and highlight the text</label>
-          <label><input type="checkbox" data-role="auto"> Read each new prompt automatically (including probes)</label>
-        </div>
-        <div class="teto-settings__actions">
-          <button type="button" class="teto-btn" data-act="voice">Voice setup</button>
-          <button type="button" class="teto-btn" data-act="assets">Character assets</button>
-          <button type="button" class="teto-btn teto-btn--ghost" data-act="preview">Preview voice</button>
-          <span class="teto-status" data-role="status"></span>
-        </div>`;
+        <p class="teto-settings__lead">How Teto reads your lessons.</p>
 
-      const charSelect = root.querySelector('[data-role="character"]');
-      for (const character of this.catalog) {
-        const option = el("option", "", character.name);
-        option.value = character.id;
-        charSelect.append(option);
-      }
+        <section class="teto-settings__section">
+          <div class="teto-settings__grid">
+            <label class="teto-field"><span class="teto-field__label">Character</span><select class="teto-input" data-role="character"></select></label>
+            <label class="teto-field"><span class="teto-field__label">Reading speed</span><select class="teto-input" data-role="speed">
+              <option value="0.75">0.75×</option><option value="0.9">0.9×</option><option value="1">1×</option>
+              <option value="1.1">1.1×</option><option value="1.25">1.25×</option><option value="1.5">1.5×</option>
+            </select></label>
+          </div>
+        </section>
+
+        <section class="teto-settings__section">
+          <h3 class="teto-settings__heading">Voice</h3>
+          <div class="teto-source" role="radiogroup" aria-label="Where the voice runs">
+            <button type="button" class="teto-source__option" role="radio" data-source="cloud">
+              <strong>Cloud</strong><span>Fish Audio or Microsoft Edge. Needs internet, nothing to install.</span>
+            </button>
+            <button type="button" class="teto-source__option" role="radio" data-source="local">
+              <strong>Local</strong><span>RVC or GPT-SoVITS running on this computer.</span>
+            </button>
+          </div>
+          <div class="teto-settings__grid">
+            <label class="teto-field teto-field--wide"><span class="teto-field__label">Engine</span><select class="teto-input" data-role="engine"></select></label>
+            <label class="teto-field teto-panel" data-for="fish"><span class="teto-field__label">Model</span><select class="teto-input" data-role="fish-model"></select></label>
+            <label class="teto-field teto-panel" data-for="fish"><span class="teto-field__label">Voice ID</span><input class="teto-input" data-role="fish-voice" spellcheck="false" maxlength="32"></label>
+            <div class="teto-field teto-field--wide teto-panel" data-for="fish"><span class="teto-field__hint" data-role="fish-key"></span></div>
+            <label class="teto-field teto-field--wide teto-panel" data-for="edge rvc"><span class="teto-field__label" data-role="edge-label">English voice</span><select class="teto-input" data-role="edge"></select></label>
+            <label class="teto-field teto-field--wide teto-panel" data-for="rvc"><span class="teto-field__label">RVC server</span><input class="teto-input" data-role="rvc-url" type="url"><span class="teto-field__hint">Start it with scripts/start-teto.sh or the teto-rvc service.</span></label>
+            <label class="teto-field teto-field--wide teto-panel" data-for="clone"><span class="teto-field__label">GPT-SoVITS server</span><input class="teto-input" data-role="clone-url" type="url"><span class="teto-field__hint">Add the reference clip in Voice setup.</span></label>
+          </div>
+          <div class="teto-settings__actions">
+            <button type="button" class="teto-btn" data-act="voice"></button>
+            <button type="button" class="teto-btn teto-btn--ghost" data-act="preview">Preview voice</button>
+            <span class="teto-status" data-role="status"></span>
+          </div>
+        </section>
+
+        <section class="teto-settings__section">
+          <h3 class="teto-settings__heading">Reading</h3>
+          <div class="teto-settings__checks">
+            <label><input type="checkbox" data-role="auto"> Read each new prompt automatically (including probes)</label>
+            <label><input type="checkbox" data-role="inline"> Read inline in the lesson and highlight the text</label>
+            <label><input type="checkbox" data-role="scroll"> Auto-scroll the highlighted sentence</label>
+            <label><input type="checkbox" data-role="text"> Show the lesson text panel in the full reader</label>
+          </div>
+        </section>
+
+        <section class="teto-settings__section">
+          <h3 class="teto-settings__heading">Character</h3>
+          <div class="teto-settings__checks">
+            <label><input type="checkbox" data-role="3d"> Use the 3D model in the reader when one is installed</label>
+            <label><input type="checkbox" data-role="clips"> Play Japanese reaction clips</label>
+          </div>
+          <div class="teto-settings__actions">
+            <button type="button" class="teto-btn teto-btn--ghost" data-act="assets">Character assets</button>
+          </div>
+        </section>`;
+
+      const $ = (selector) => root.querySelector(selector);
+      const fill = (selectEl, options) => {
+        selectEl.replaceChildren();
+        for (const [value, label] of options) {
+          const option = el("option", "", label);
+          option.value = value;
+          selectEl.append(option);
+        }
+      };
+
+      const charSelect = $('[data-role="character"]');
+      fill(charSelect, this.catalog.map((character) => [character.id, character.name]));
       charSelect.value = this.character.id;
-      const engine = root.querySelector('[data-role="engine"]');
-      engine.value = this.settings.engine;
-      const edge = root.querySelector('[data-role="edge"]');
-      for (const [value, label] of [
-        ["en-US-AvaNeural", "Ava · warm"], ["en-US-EmmaNeural", "Emma · lively"],
-        ["en-US-MichelleNeural", "Michelle · soft"], ["en-US-AnaNeural", "Ana · childlike"],
-        ["en-AU-NatashaNeural", "Natasha · Australian"], ["ja-JP-NanamiNeural", "Nanami · Japanese accent"],
-      ]) {
-        const option = el("option", "", label);
-        option.value = value;
-        edge.append(option);
-      }
-      edge.value = this.settings.edgeVoice;
-      const speed = root.querySelector('[data-role="speed"]');
+      const speed = $('[data-role="speed"]');
       speed.value = String(this.settings.speed || 1);
-      const cloneUrl = root.querySelector('[data-role="clone-url"]');
-      cloneUrl.value = this.settings.cloneUrl;
-      const rvcUrl = root.querySelector('[data-role="rvc-url"]');
+      const engine = $('[data-role="engine"]');
+      const sourceButtons = [...root.querySelectorAll("[data-source]")];
+      const panels = [...root.querySelectorAll(".teto-panel")];
+      const fishModel = $('[data-role="fish-model"]');
+      fill(fishModel, FISH_MODELS);
+      fishModel.value = this.settings.fishModel;
+      const fishVoice = $('[data-role="fish-voice"]');
+      fishVoice.value = this.settings.fishVoiceId;
+      fishVoice.placeholder = FISH_DEFAULT_VOICE;
+      const fishKey = $('[data-role="fish-key"]');
+      const edge = $('[data-role="edge"]');
+      fill(edge, EDGE_VOICES);
+      edge.value = this.settings.edgeVoice;
+      const edgeLabel = $('[data-role="edge-label"]');
+      const rvcUrl = $('[data-role="rvc-url"]');
       rvcUrl.value = this.settings.rvcUrl;
-      const clips = root.querySelector('[data-role="clips"]');
-      clips.checked = Boolean(this.settings.useClips);
-      const scroll = root.querySelector('[data-role="scroll"]');
-      scroll.checked = Boolean(this.settings.autoScroll);
-      const showText = root.querySelector('[data-role="text"]');
-      showText.checked = Boolean(this.settings.showText);
-      const use3d = root.querySelector('[data-role="3d"]');
-      use3d.checked = Boolean(this.settings.use3d);
-      const inline = root.querySelector('[data-role="inline"]');
-      inline.checked = this.settings.inlineReader !== false;
-      const autoRead = root.querySelector('[data-role="auto"]');
-      autoRead.checked = this.settings.autoRead !== false;
-      const status = root.querySelector('[data-role="status"]');
+      const cloneUrl = $('[data-role="clone-url"]');
+      cloneUrl.value = this.settings.cloneUrl;
+      const voiceButton = $('[data-act="voice"]');
+      const checks = {
+        autoRead: $('[data-role="auto"]'),
+        inlineReader: $('[data-role="inline"]'),
+        autoScroll: $('[data-role="scroll"]'),
+        showText: $('[data-role="text"]'),
+        use3d: $('[data-role="3d"]'),
+        useClips: $('[data-role="clips"]'),
+      };
+      for (const [key, box] of Object.entries(checks)) {
+        box.checked = key === "inlineReader" || key === "autoRead" ? this.settings[key] !== false : Boolean(this.settings[key]);
+      }
+      const status = $('[data-role="status"]');
+      let statusTimer = 0;
+      const say = (text, clearAfter = 0) => {
+        window.clearTimeout(statusTimer);
+        status.textContent = text;
+        if (clearAfter) statusTimer = window.setTimeout(() => { status.textContent = ""; }, clearAfter);
+      };
+
+      const showVoice = () => {
+        const current = this.settings.engine;
+        const source = voiceSource(current);
+        for (const option of sourceButtons) {
+          const on = option.dataset.source === source;
+          option.classList.toggle("is-active", on);
+          option.setAttribute("aria-checked", String(on));
+        }
+        fill(engine, ENGINES[source]);
+        engine.value = current;
+        for (const panel of panels) panel.hidden = !panel.dataset.for.split(" ").includes(current);
+        edgeLabel.textContent = current === "rvc" ? "Base voice (RVC turns it into Teto)" : "English voice";
+        voiceButton.textContent = current === "fish" ? "Fish Audio setup" : current === "clone" ? "Reference clip setup" : "Voice setup";
+        if (current === "fish") {
+          void this.ctx.call("fish.status").then((state) => {
+            fishKey.textContent = state?.hasKey
+              ? `API key saved (${state.hint}).`
+              : "No API key yet: open Fish Audio setup to add one. Until then Teto uses the Edge voice.";
+          }).catch(() => { fishKey.textContent = ""; });
+        }
+      };
 
       const persist = async () => {
+        const voiceId = fishVoice.value.trim().toLowerCase();
+        if (voiceId && !/^[a-f0-9]{32}$/.test(voiceId)) {
+          say("Fish Audio voice IDs are 32 hex characters (the end of the voice's page URL).");
+          return;
+        }
         this.settings.characterId = charSelect.value;
-        this.settings.engine = engine.value;
-        this.settings.edgeVoice = edge.value;
         this.settings.speed = Number(speed.value) || 1;
-        this.settings.cloneUrl = cloneUrl.value.trim();
+        this.settings.fishModel = fishModel.value;
+        this.settings.fishVoiceId = voiceId || FISH_DEFAULT_VOICE;
+        this.settings.edgeVoice = edge.value;
         this.settings.rvcUrl = rvcUrl.value.trim();
-        this.settings.useClips = clips.checked;
-        this.settings.autoScroll = scroll.checked;
-        this.settings.showText = showText.checked;
-        this.settings.use3d = use3d.checked;
-        this.settings.inlineReader = inline.checked;
-        this.settings.autoRead = autoRead.checked;
+        this.settings.cloneUrl = cloneUrl.value.trim();
+        for (const [key, box] of Object.entries(checks)) this.settings[key] = box.checked;
         await this.saveSettings();
         this.refreshReader();
-        status.textContent = "Saved.";
-        window.setTimeout(() => { status.textContent = ""; }, 1800);
+        say("Saved.", 1800);
       };
+
+      for (const option of sourceButtons) {
+        option.addEventListener("click", () => {
+          setEngine(this.settings, engineForSource(this.settings, option.dataset.source));
+          showVoice();
+          void persist();
+        });
+      }
+      engine.addEventListener("change", () => {
+        setEngine(this.settings, engine.value);
+        showVoice();
+        void persist();
+      });
       charSelect.addEventListener("change", async () => {
         await this.setCharacter(charSelect.value);
         await persist();
       });
-      for (const control of [engine, edge, speed, clips, scroll, showText, use3d, inline, autoRead]) {
+      for (const control of [speed, fishModel, fishVoice, edge, rvcUrl, cloneUrl, ...Object.values(checks)]) {
         control.addEventListener("change", () => { void persist(); });
       }
-      cloneUrl.addEventListener("change", () => { void persist(); });
-      rvcUrl.addEventListener("change", () => { void persist(); });
-
-      root.querySelector('[data-act="voice"]').addEventListener("click", () => { void this.openVoiceDialog(); });
-      root.querySelector('[data-act="assets"]').addEventListener("click", () => { void this.openAssetsDialog(); });
-      root.querySelector('[data-act="preview"]').addEventListener("click", async () => {
-        status.textContent = "Synthesizing…";
+      voiceButton.addEventListener("click", () => {
+        // The dialog can change the engine, voice or key; reflect it here.
+        const onClosed = () => {
+          fishModel.value = this.settings.fishModel;
+          fishVoice.value = this.settings.fishVoiceId;
+          edge.value = this.settings.edgeVoice;
+          rvcUrl.value = this.settings.rvcUrl;
+          cloneUrl.value = this.settings.cloneUrl;
+          showVoice();
+        };
+        void this.openVoiceDialog({ onClosed });
+      });
+      $('[data-act="assets"]').addEventListener("click", () => { void this.openAssetsDialog(); });
+      $('[data-act="preview"]').addEventListener("click", async () => {
+        say("Synthesizing…");
         try {
-          await this.speakLine(`Hello! I'm ${this.character.name}. Let's study together.`);
-          status.textContent = "Playing preview.";
+          const result = await this.speakLine(`Hello! I'm ${this.character.name}. Let's study together.`);
+          say(result?.fallbackReason ? `Used the Edge voice: ${result.fallbackReason}` : "Playing preview.", 6000);
         } catch (error) {
-          status.textContent = error instanceof Error ? error.message : "Preview failed.";
+          say(error instanceof Error ? error.message : "Preview failed.");
         }
       });
+      showVoice();
 
       container.append(root);
       const abort = () => root.remove();

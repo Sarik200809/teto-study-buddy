@@ -659,3 +659,46 @@
   background-color: rgba(224, 90, 107, .52);
   color: inherit;
 }
+
+/* Fish Audio voice search results (voice dialog). */
+.teto-fish-results { display: flex; flex-direction: column; gap: 6px; max-height: 240px; overflow-y: auto; margin-top: 4px; }
+.teto-fish-results:empty { display: none; }
+.teto-fish-voice { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 7px 10px; border-radius: 8px; border: 1px solid color-mix(in srgb, var(--teto-accent, #f4a6b8) 28%, transparent); }
+.teto-fish-voice__info { display: flex; flex-direction: column; gap: 2px; min-width: 0; font-size: 12px; }
+.teto-fish-voice__info strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.teto-fish-voice__info span { font-size: 11px; color: var(--muted-foreground, #756b76); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* Voice source switch (settings page + voice dialog). */
+.teto-panel[hidden], .teto-settings [hidden], .teto-btn[hidden] { display: none !important; }
+.teto-settings__section { padding: 18px 0; border-top: 1px solid var(--border, rgba(127, 127, 127, .22)); }
+.teto-settings__section:first-of-type { border-top: 0; padding-top: 4px; }
+.teto-settings__heading { margin: 0 0 12px; font-size: 14px; letter-spacing: -.01em; }
+.teto-settings__section .teto-settings__checks { margin: 0; }
+.teto-settings__section .teto-settings__actions { margin-top: 14px; }
+.teto-source { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin-bottom: 14px; }
+.teto-source__option {
+  display: flex; flex-direction: column; align-items: flex-start; gap: 3px; padding: 11px 13px; text-align: left;
+  border-radius: 10px; border: 1px solid var(--border, rgba(127, 127, 127, .3)); background: transparent;
+  color: inherit; font: inherit; cursor: pointer; transition: border-color .15s, background .15s;
+}
+.teto-source__option strong { font-size: 13px; }
+.teto-source__option span { font-size: 11.5px; line-height: 1.4; color: var(--muted-foreground, #756b76); }
+.teto-source__option:hover { border-color: color-mix(in srgb, var(--teto-accent, #f4a6b8) 60%, transparent); }
+.teto-source__option.is-active {
+  border-color: var(--teto-accent, #f4a6b8);
+  background: color-mix(in srgb, var(--teto-accent, #f4a6b8) 14%, transparent);
+  box-shadow: 0 0 0 1px var(--teto-accent, #f4a6b8) inset;
+}
+.teto-source__option:focus-visible { outline: 2px solid var(--teto-accent, #f4a6b8); outline-offset: 2px; }
+.teto-inline-row { display: flex; gap: 8px; align-items: center; min-width: 0; }
+.teto-inline-row .teto-input { flex: 1 1 auto; min-width: 0; }
+.teto-inline-row .teto-btn { flex: 0 0 auto; }
+.teto-dialog__panel { display: flex; flex-direction: column; gap: 10px; margin-top: 12px; }
+.teto-dialog__panel .teto-status { margin-top: 0; }
+.teto-dialog__panel .teto-dialog__grid { margin-top: 0; }
+.teto-dialog__grid--even { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+@media (max-width: 560px) {
+  .teto-source, .teto-dialog__grid--even { grid-template-columns: 1fr; }
+}
+.teto-dialog__panel > .teto-btn { align-self: flex-start; }
+.teto-settings .teto-input, .teto-dialog__panel .teto-input, .teto-inline-row .teto-input { box-sizing: border-box; max-width: 100%; }

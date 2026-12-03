@@ -237,6 +237,168 @@ async function rvcConvert(wav, rvcUrl) {
   }
 }
 
+/* ------------------------------------------------------------ Fish Audio */
+// Docs: https://docs.fish.audio/api-reference/endpoint/openapi-v1/text-to-speech
+//       https://docs.fish.audio/developer-guide/models-pricing/models/s3-pro
+
+// The `model` header is an allowlist on purpose: Fish silently serves an
+// unknown or missing header with the paid `s2.1-pro`, so never forward a
+// free-form value. `s3-pro-free` is the same model as `s3-pro` at $0 under
+// fair-use limits (it is documented on the model/pricing pages, though the
+// OpenAPI enum still lists the older `s2.1-pro-free`).
+const FISH_MODELS = new Set(["s3-pro-free", "s3-pro", "s2.1-pro", "drama-3"]);
+const FISH_DEFAULT_MODEL = "s3-pro-free";
+const FISH_DEFAULT_VOICE = "a3b3f0a9c49340bd8fa722d83c81cb08";
+const FISH_MAX_CONCURRENT = 3; // pay-as-you-go accounts allow 5 concurrent requests
+const FISH_TIMEOUT_MS = 60_000;
+
+function fishBase() {
+  // Overridable only for tests; production always talks to api.fish.audio.
+  return process.env.TETO_FISH_API_BASE || "https://api.fish.audio";
+}
+
+function fishModel(value) {
+  const model = String(value ?? "");
+  return FISH_MODELS.has(model) ? model : FISH_DEFAULT_MODEL;
+}
+
+function fishVoiceId(value) {
+  const id = String(value ?? "").trim().toLowerCase();
+  if (!id) return FISH_DEFAULT_VOICE;
+  if (!/^[a-f0-9]{32}$/.test(id)) throw new Error("Fish Audio voice IDs are 32 hex characters.");
+  return id;
+}
+
+/**
+ * S3 Pro treats `[text]` as a spoken-delivery direction (not spoken), keeps
+ * `<|…|>` as control tokens and `<whisper>…` as scoped tags. Lesson text uses
+ * brackets for intervals, citations and arrays, so make them literal prose.
+ */
+function fishText(text) {
+  return text
+    .replace(/<\|[^|>]*\|>/gu, " ")
+    .replace(/<\/?(?:whisper|emphasis|soft|fast|slow|stress|forceful)>/giu, " ")
+    .replace(/\[/gu, "(")
+    .replace(/\]/gu, ")")
+    .replace(/\s+/gu, " ")
+    .trim();
+}
+
+let fishActive = 0;
+const fishQueue = [];
+async function withFishSlot(task) {
+  if (fishActive >= FISH_MAX_CONCURRENT) await new Promise((resolve) => fishQueue.push(resolve));
+  fishActive += 1;
+  try { return await task(); } finally {
+    fishActive -= 1;
+    fishQueue.shift()?.();
+  }
+}
+
+async function fishErrorMessage(response, model) {
+  const detail = await response.text().catch(() => "");
+  let message = detail.slice(0, 300);
+  try {
+    const parsed = JSON.parse(detail);
+    message = [parsed.message, parsed.reason].filter(Boolean).join(": ") || message;
+  } catch { /* plain-text or empty body */ }
+  if (response.status === 401) return "Fish Audio rejected the API key (401). Check it in Voice setup.";
+  if (response.status === 402) return `Fish Audio has no API credit for ${model} (402). Use s3-pro-free or add credit.`;
+  if (response.status === 403) return `Fish Audio refused this key for ${model} (403).`;
+  if (response.status === 400 && /reference|model|voice/i.test(message)) return `Fish Audio voice not found or invalid (400): ${message}`;
+  return `Fish Audio ${response.status}: ${message || "request failed"}`;
+}
+
+async function fishTts({ text, apiKey, model, voiceId, speed, signal }) {
+  if (!apiKey) throw new Error("No Fish Audio API key is saved. Add one in Voice setup.");
+  const body = JSON.stringify({
+    text: fishText(text),
+    reference_id: voiceId,
+    format: "mp3",
+    mp3_bitrate: 128,
+    // `low` is not available on s3-pro-free; `balanced` is the default anyway.
+    latency: "balanced",
+    normalize: true,
+    language: "en",
+    prosody: { speed: Math.max(0.5, Math.min(2, speed)), volume: 0, normalize_loudness: true },
+  });
+  // Retry only 429 and 5xx, with backoff; other 4xx are permanent (docs: errors).
+  const delays = [600, 1800];
+  for (let attempt = 0; ; attempt += 1) {
+    abortIfNeeded(signal);
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), FISH_TIMEOUT_MS);
+    let response;
+    try {
+      response = await withFishSlot(() => fetch(new URL("/v1/tts", fishBase()), {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${apiKey}`,
+          "content-type": "application/json",
+          model,
+        },
+        body,
+        signal: controller.signal,
+      }).then(async (res) => ({ res, audio: res.ok ? Buffer.from(await res.arrayBuffer()) : null })));
+    } catch (error) {
+      clearTimeout(timer);
+      if (error && error.name === "AbortError") throw new Error("Fish Audio timed out after 60 seconds.");
+      if (attempt < delays.length) { await new Promise((r) => setTimeout(r, delays[attempt])); continue; }
+      throw new Error(`Fish Audio is unreachable: ${error instanceof Error ? error.message : "network error"}`);
+    }
+    clearTimeout(timer);
+    const { res, audio } = response;
+    if (res.ok) {
+      if (!audio.length) throw new Error("Fish Audio returned empty audio.");
+      if (audio.length > MAX_AUDIO_BYTES) throw new Error("Fish Audio audio is too large.");
+      const kind = audioKind(audio);
+      if (!kind) throw new Error("Fish Audio returned something that is not audio.");
+      return { audio, mime: mimeForKind(kind), engine: "fish" };
+    }
+    if ((res.status === 429 || res.status >= 500) && attempt < delays.length) {
+      await res.body?.cancel().catch(() => {});
+      await new Promise((r) => setTimeout(r, delays[attempt]));
+      continue;
+    }
+    throw new Error(await fishErrorMessage(res, model));
+  }
+}
+
+async function fishGet(pathname, apiKey, params = {}) {
+  const url = new URL(pathname, fishBase());
+  for (const [key, value] of Object.entries(params)) {
+    if (value !== undefined && value !== null && value !== "") url.searchParams.set(key, String(value));
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 15_000);
+  try {
+    const response = await fetch(url, {
+      headers: apiKey ? { authorization: `Bearer ${apiKey}` } : {},
+      signal: controller.signal,
+    });
+    if (!response.ok) throw new Error(await fishErrorMessage(response, "the voice library"));
+    return await response.json();
+  } catch (error) {
+    if (error && error.name === "AbortError") throw new Error("Fish Audio did not answer within 15 seconds.");
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function fishVoiceSummary(item) {
+  return {
+    id: String(item._id ?? ""),
+    title: String(item.title ?? "").slice(0, 120),
+    description: String(item.description ?? "").slice(0, 240),
+    languages: Array.isArray(item.languages) ? item.languages.map(String).slice(0, 8) : [],
+    author: String(item.author?.nickname ?? "").slice(0, 80),
+    uses: Number(item.task_count) || 0,
+    likes: Number(item.like_count) || 0,
+    state: String(item.state ?? ""),
+  };
+}
+
 async function pruneCache(cacheDir) {
   try {
     const names = (await fsp.readdir(cacheDir)).filter((name) => name.endsWith(".audio"));
@@ -290,6 +452,79 @@ exports.activate = async function activate(ctx) {
     return { ok: true };
   });
 
+  // Reader settings also live here: IndexedDB is per-origin and the origin
+  // changes on every launch (see progress above), which reset the engine.
+  const settingsFile = path.join(dataDir, "settings.json");
+  ctx.handle("settings.get", async () => {
+    const value = await readJson(settingsFile, null);
+    return value && typeof value === "object" && !Array.isArray(value) ? value : null;
+  });
+  ctx.handle("settings.set", async (input) => {
+    if (!input || typeof input !== "object" || Array.isArray(input)) throw new Error("Invalid settings payload.");
+    const clean = {};
+    for (const [key, value] of Object.entries(input)) {
+      if (!/^[A-Za-z][A-Za-z0-9]{0,39}$/.test(key)) continue;
+      if (["string", "number", "boolean"].includes(typeof value)) {
+        clean[key] = typeof value === "string" ? value.slice(0, 400) : value;
+      }
+    }
+    const body = JSON.stringify(clean, null, 2) + "\n";
+    if (Buffer.byteLength(body) > 16_384) throw new Error("Settings payload is too large.");
+    await atomicWrite(settingsFile, Buffer.from(body, "utf8"));
+    return { ok: true };
+  });
+
+  // The Fish Audio key stays in the backend: it is written with 0600
+  // permissions and is never returned to the renderer, only a short hint.
+  const fishFile = path.join(dataDir, "fish.json");
+  const readFishKey = async () => {
+    const saved = await readJson(fishFile, null);
+    if (saved && typeof saved.apiKey === "string" && saved.apiKey) return { key: saved.apiKey, source: "saved" };
+    if (process.env.FISH_API_KEY) return { key: process.env.FISH_API_KEY.trim(), source: "env" };
+    return { key: "", source: null };
+  };
+  ctx.handle("fish.status", async () => {
+    const { key, source } = await readFishKey();
+    return { hasKey: Boolean(key), source, hint: key ? `…${key.slice(-4)}` : "" };
+  });
+  ctx.handle("fish.setKey", async (input) => {
+    const key = String(input && input.apiKey ? input.apiKey : "").trim();
+    if (!key) throw new Error("Paste a Fish Audio API key first.");
+    if (key.length > 256 || /\s/u.test(key)) throw new Error("That does not look like a Fish Audio API key.");
+    const temp = `${fishFile}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
+    await fsp.writeFile(temp, JSON.stringify({ version: 1, apiKey: key }) + "\n", { mode: 0o600 });
+    await fsp.rename(temp, fishFile);
+    await fsp.chmod(fishFile, 0o600).catch(() => {});
+    return { ok: true, hasKey: true, source: "saved", hint: `…${key.slice(-4)}` };
+  });
+  ctx.handle("fish.clearKey", async () => {
+    await fsp.rm(fishFile, { force: true });
+    return { ok: true };
+  });
+  ctx.handle("fish.voices", async (input) => {
+    abortIfNeeded(ctx.signal);
+    const query = String(input && input.query ? input.query : "").trim().slice(0, 100);
+    const page = Math.max(1, Math.min(50, Math.floor(Number(input && input.page) || 1)));
+    const { key } = await readFishKey();
+    const data = await fishGet("/model", key, {
+      title: query || "teto",
+      page_size: 20,
+      page_number: page,
+      sort_by: "task_count",
+    });
+    const items = Array.isArray(data && data.items) ? data.items : [];
+    return {
+      total: Number(data && data.total) || 0,
+      items: items.filter((item) => item && item.type === "tts" && item.state === "trained").map(fishVoiceSummary),
+    };
+  });
+  ctx.handle("fish.voice", async (input) => {
+    abortIfNeeded(ctx.signal);
+    const id = fishVoiceId(input && input.voiceId);
+    const { key } = await readFishKey();
+    return fishVoiceSummary(await fishGet(`/model/${id}`, key));
+  });
+
   const readVoices = async () => {
     const value = await readJson(voicesFile, { version: 1, characters: {} });
     if (!value || value.version !== 1 || typeof value.characters !== "object" || value.characters === null) {
@@ -307,7 +542,21 @@ exports.activate = async function activate(ctx) {
       edge: { reachable: true, voices: [...EDGE_VOICES] },
       clone: { reachable: false, detail: "not configured" },
       rvc: { reachable: false, detail: "not configured" },
+      fish: { reachable: false, detail: "no API key" },
     };
+    if (input && typeof input === "object" && input.fish) {
+      try {
+        const { key } = await readFishKey();
+        // Looking up the voice costs nothing and proves the API answers and
+        // the voice ID exists. The key itself is only exercised by real TTS.
+        const voice = fishVoiceSummary(await fishGet(`/model/${fishVoiceId(input.fishVoiceId)}`, key));
+        result.fish = key
+          ? { reachable: true, detail: `voice “${voice.title}”` }
+          : { reachable: false, detail: `voice “${voice.title}” found, but no API key saved` };
+      } catch (error) {
+        result.fish = { reachable: false, detail: error instanceof Error ? error.message : "unreachable" };
+      }
+    }
     const cloneUrl = input && typeof input === "object" ? input.cloneUrl : undefined;
     if (cloneUrl) {
       try {
@@ -425,7 +674,9 @@ exports.activate = async function activate(ctx) {
     const text = cleanText(input.text);
     if (!text) throw new Error("Text is required.");
     const id = characterId(input.characterId);
-    const engine = ["clone", "rvc"].includes(input.engine) ? input.engine : "edge";
+    const engine = ["clone", "rvc", "fish"].includes(input.engine) ? input.engine : "edge";
+    const fishModelId = engine === "fish" ? fishModel(input.fishModel) : null;
+    const fishVoice = engine === "fish" ? fishVoiceId(input.fishVoiceId) : null;
     const rvcUrl = String(input.rvcUrl || "http://127.0.0.1:5052");
     const edgeVoice = EDGE_VOICES.has(String(input.edgeVoice)) ? String(input.edgeVoice) : "en-US-AvaNeural";
     const rate = Number.isFinite(input.rate) ? Math.max(-50, Math.min(50, Math.round(input.rate))) : 0;
@@ -451,6 +702,7 @@ exports.activate = async function activate(ctx) {
       text,
       ref: cloneConfig ? `${cloneConfig.refAudioPath}:${cloneConfig.promptText}:${cloneConfig.promptLang}:${(() => { try { return fs.statSync(cloneConfig.refAudioPath).mtimeMs; } catch { return 0; } })()}` : null,
       rvc: engine === "rvc" ? rvcUrl : null,
+      fish: engine === "fish" ? `${fishModelId}:${fishVoice}` : null,
     })).digest("hex");
     const cachedFile = path.join(cacheDir, `${cacheKey}.audio`);
     const metaFile = path.join(cacheDir, `${cacheKey}.json`);
@@ -481,6 +733,15 @@ exports.activate = async function activate(ctx) {
         fallbackReason = error instanceof Error ? error.message : "GPT-SoVITS failed";
         result = await edgeTts(text, edgeVoice, rate, pitch);
       }
+    } else if (engine === "fish") {
+      try {
+        const { key } = await readFishKey();
+        result = await fishTts({ text, apiKey: key, model: fishModelId, voiceId: fishVoice, speed, signal: ctx.signal });
+      } catch (error) {
+        if (strict) throw error;
+        fallbackReason = error instanceof Error ? error.message : "Fish Audio failed";
+        result = await edgeTts(text, edgeVoice, rate, pitch);
+      }
     } else if (engine === "rvc") {
       let baseAudio = null;
       try {
@@ -506,7 +767,7 @@ exports.activate = async function activate(ctx) {
       await atomicWrite(metaFile, Buffer.from(JSON.stringify({
         mime: result.mime,
         engine: result.engine,
-        voice: result.engine === "edge" ? edgeVoice : result.engine === "rvc" ? "rvc" : id,
+        voice: result.engine === "edge" ? edgeVoice : result.engine === "rvc" ? "rvc" : result.engine === "fish" ? `fish:${fishVoice}` : id,
         createdAt: new Date().toISOString(),
       }), "utf8"));
       void pruneCache(cacheDir);
@@ -517,7 +778,7 @@ exports.activate = async function activate(ctx) {
       mime: result.mime,
       engine: result.engine,
       cached: false,
-      voice: result.engine === "edge" ? edgeVoice : result.engine === "rvc" ? "rvc" : id,
+      voice: result.engine === "edge" ? edgeVoice : result.engine === "rvc" ? "rvc" : result.engine === "fish" ? `fish:${fishVoice}` : id,
       ...(fallbackReason ? { fallbackReason } : {}),
     };
   });

@@ -1,6 +1,7 @@
 /** The reader surface: character stage, lesson text, transport and reactions. */
 
 import { findCharacter } from "./catalog.js";
+import { engineLabel } from "./tts-request.js";
 
 const SPEEDS = [0.75, 0.9, 1, 1.1, 1.25, 1.5];
 
@@ -184,9 +185,7 @@ export function mountReader(app, container, signal, { view, passages, autoStart 
         : app.pack?.idle?.builtin ? "Built-in demo"
         : app.pack?.idle ? "MMD clip"
           : app.pack?.icon ? "Icon only" : "Placeholder";
-    voiceBadge.textContent = settings.engine === "clone" && app.voiceState?.hasRef
-      ? "Cloned voice"
-      : settings.engine === "rvc" ? "Cloned voice · RVC" : "English TTS";
+    voiceBadge.textContent = engineLabel(settings, app.voiceState);
     root.style.setProperty("--teto-accent", app.character.color || "#f4a6b8");
   }
 
