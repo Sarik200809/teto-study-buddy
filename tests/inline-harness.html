@@ -1,0 +1,13 @@
+<!doctype html><html><head><meta charset="utf-8"><title>Inline highlight</title><link rel="stylesheet" href="../styles.css"><style>body{font:16px/1.7 system-ui;max-width:680px;margin:40px auto;background:#fff;color:#222}article p{margin:1em 0}</style></head><body>
+<article><p id="a">Before we look at the consequences of this for vacuous truth and contrapositive proofs, try taking one step from the equivalence above.</p>
+<p id="b">In words, an implication P implies Q is broken in only one situation: when the hypothesis P holds and the conclusion Q fails.</p></article>
+<script type="module">
+import { InlineReader } from '../src/inline-reader.js';
+const app={audio:{duration:6,currentOffset:()=>2.4}};
+const reader=new InlineReader(app);
+const sentence='an implication P implies Q is broken in only one situation: when the hypothesis P holds and the conclusion Q fails.';
+const ok=reader.highlight(sentence,{scroll:false});
+document.title=ok?'highlighted':'not-found';
+setTimeout(()=>reader.updateWord(),300);
+window.__reader=reader;
+</script></body></html>

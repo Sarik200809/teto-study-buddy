@@ -1,0 +1,7 @@
+<!doctype html><html><head><meta charset="utf-8"><style>html,body{margin:0;background:transparent;overflow:hidden}canvas{display:block;width:512px;height:512px}</style></head><body><canvas id="c" width="512" height="512"></canvas><script type="module">
+import { createVrmHeadStage } from "../dist/assets/stage3d.js";
+const blob=await (await fetch('../src/assets/teto/kasane-teto/teto.vrm')).blob();
+const url=URL.createObjectURL(blob);
+const stage=createVrmHeadStage(document.querySelector('#c'), {modelUrl:url, onReady:()=>{document.title='ready';}, onError:(e)=>{document.title='err '+e;}});
+window.__stage=stage;
+</script></body></html>

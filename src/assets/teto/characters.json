@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "characters": [
+    {
+      "id": "kasane-teto",
+      "name": "Kasane Teto",
+      "jp": "重音テト",
+      "color": "#e05a6b",
+      "assets": {
+        "vrm": "teto/kasane-teto/teto.vrm",
+        "icon": "teto/kasane-teto/icon.png"
+      }
+    }
+  ]
+}
